@@ -1,0 +1,8 @@
+# Eventi FTMO riservati che riguardano XAUUSD, per GoldScalper_FTMO_2Step_Ercole.mq5 (fase FTMO Account Standard).
+# Copia questo file in Common\Files\GSF2_ftmo_events_XAUUSD.csv e compilalo dal calendario FTMO.
+# Orari in UTC, formato AAAA.MM.GG HH:MM. Colonna instruments: valute o simboli separati da ';'
+# (sono considerati gli eventi che contengono USD, XAU oppure ALL).
+# La riga #coverage dichiara il periodo verificato. Senza di essa l'EA lo deduce dal primo e
+# dall'ultimo evento e lo segnala nel Journal. Togli il # iniziale e inserisci le date reali:
+##coverage,AAAA.MM.GG 00:00,AAAA.MM.GG 23:59
+time_utc,instruments,event
