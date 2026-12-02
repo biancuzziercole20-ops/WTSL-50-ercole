@@ -1,0 +1,12 @@
+# Modello del file eventi FTMO per la fase "finanziato Standard".
+# Copialo in <Dati comuni MT5>\Files\GSF_ftmo_news_XAUUSD.csv (File > Apri cartella dati comuni).
+# Fonte: calendario economico FTMO, eventi marcati "Restricted event" (https://ftmo.com/en/calendar/).
+# Una riga per evento, ora UTC nel formato aaaa.mm.gg hh:mi, poi strumento o valuta, poi nome.
+# Gli eventi USD riguardano XAUUSD (tabella della FAQ FTMO sulle news).
+# La riga #coverage_utc dichiara il periodo controllato: fuori da esso l'EA segnala un buco di copertura
+# e con InpFtmoNewsGapBlocks = true sospende i nuovi ingressi.
+# Questo modello non contiene eventi reali: le righe "# esempio" sono ignorate dall'EA.
+# esempio: #coverage_utc,2027.01.01 00:00,2027.01.31 23:59
+# esempio: 2027.01.08 13:30,USD,Non-Farm Employment Change
+# esempio: 2027.01.13 13:30,USD,CPI y/y
+time_utc,instrument,event
