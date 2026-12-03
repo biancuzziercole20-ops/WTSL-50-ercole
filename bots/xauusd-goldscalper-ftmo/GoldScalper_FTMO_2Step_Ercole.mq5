@@ -38,8 +38,8 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2026 Kla1524 - MIT License (GoldScalperM15); adattamento FTMO 2-Step 2026"
 #property link      "https://github.com/Kla1524/GoldScalperM15"
-#property version   "1.00"
-#define   GSF_VERSION "1.00"
+#property version   "1.01"
+#define   GSF_VERSION "1.01"
 #property description "XAUUSD M15 - breakout del range asiatico (GoldScalperM15 v1.53) con regole FTMO 2-Step."
 #property description "Pavimenti di equity sul giorno di Praga, quote di rischio sul conto, lotti con costi."
 
@@ -185,6 +185,10 @@ long GsfFloorDiv(long a, long b)
       q--;
    return q;
 }
+
+// Minimo e massimo tra interi senza passare da double (MathMin/MathMax lavorano in double).
+long GsfLMin(long a, long b) { return a < b ? a : b; }
+long GsfLMax(long a, long b) { return a > b ? a : b; }
 
 // Giorni dal 1970-01-01 per una data del calendario gregoriano.
 long GsfDaysFromCivil(int y, int m, int d)
@@ -734,6 +738,7 @@ string   newsNextInfo    = "";
 //--- conto, fuso, giorno FTMO
 double   g_C = 0, g_p = 0, g_q = 0, g_T = 0;
 long     g_login = 0;
+bool     g_idOk = false;      // conto e server identificati (nel tester il login può valere 0)
 string   g_serverName = "";
 uint     g_srvHash = 0;
 string   g_identityWhy = "conto non ancora inizializzato";
@@ -893,9 +898,9 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
-   if(g_login > 0 && !g_req.active)
+   if(g_idOk && !g_req.active)
       GsfUnreserve(g_resPrefix, g_token);
-   if(g_login > 0 && !MQLInfoInteger(MQL_TESTER))
+   if(g_idOk && !MQLInfoInteger(MQL_TESTER))
       GsfLockRelease(g_lockName, g_token);
    if(reason == REASON_REMOVE || reason == REASON_CLOSE || reason == REASON_ACCOUNT)
       Print("EA fermato", CountPositions() > 0 ? ": la posizione aperta mantiene lo SL sul server" : "");
@@ -986,7 +991,7 @@ void OnTimer()
 
 void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {
-   if(g_login > 0)
+   if(g_idOk)
       GuardCheck("transazione");
    if(trans.type != TRADE_TRANSACTION_DEAL_ADD)
       return;
@@ -1351,8 +1356,8 @@ long SessionEndSec(int dow)
    long end = 0;
    datetime from, to;
    for(uint i = 0; SymbolInfoSessionTrade(_Symbol, (ENUM_DAY_OF_WEEK)dow, i, from, to); i++)
-      end = MathMax(end, (long)to == 0 ? 86400 : (long)to);
-   cache[dow] = end > 0 ? MathMin(end, (long)86400) : 86400;
+      end = GsfLMax(end, (long)to == 0 ? (long)86400 : (long)to);
+   cache[dow] = end > 0 ? GsfLMin(end, (long)86400) : (long)86400;
    return cache[dow];
 }
 
@@ -1363,16 +1368,16 @@ datetime CloseDeadline()
    MqlDateTime d;
    TimeToStruct(now, d);
    long dl = 86400;
-   if(InpDailyCloseHour >= 0)                dl = MathMin(dl, (long)InpDailyCloseHour * 3600);
-   if(InpCloseFriday && d.day_of_week == 5)  dl = MathMin(dl, (long)InpFridayCloseHour * 3600);
+   if(InpDailyCloseHour >= 0)                dl = GsfLMin(dl, (long)InpDailyCloseHour * 3600);
+   if(InpCloseFriday && d.day_of_week == 5)  dl = GsfLMin(dl, (long)InpFridayCloseHour * 3600);
    if(InpSessionGuard)
    {
       long sess = SessionEndSec(d.day_of_week);
       if(IsDstMismatch(day))
-         sess = MathMin(sess, (long)23 * 3600);
-      dl = MathMin(dl, sess - InpCloseBufferMin * 60);
+         sess = GsfLMin(sess, (long)23 * 3600);
+      dl = GsfLMin(dl, sess - (long)InpCloseBufferMin * 60);
       if(IsUSEarlyClose(day))
-         dl = MathMin(dl, (long)InpHolidayCloseHour * 3600);
+         dl = GsfLMin(dl, (long)InpHolidayCloseHour * 3600);
    }
    return day + (datetime)dl;
 }
@@ -1426,7 +1431,7 @@ bool NextLongPauseStart(datetime &pauseStart)
       }
    }
    GsfMergeSessions(s, e, n, 60);
-   g_pauseStart = n > 0 ? GsfNextLongPause(now, s, e, n, (long)InpPauseMinHours * 3600) : 0;
+   g_pauseStart = (n > 0) ? GsfNextLongPause(now, s, e, n, (long)InpPauseMinHours * 3600) : (datetime)0;
    g_pauseCacheAt = now;
    static bool warned = false;
    if(n == 0 && !warned)
@@ -1663,15 +1668,25 @@ double UnknownReserve()
 
 bool EnsureIdentity()
 {
-   if(g_login > 0)
+   if(g_idOk)
       return true;
    long login = AccountInfoInteger(ACCOUNT_LOGIN);
    string srv = AccountInfoString(ACCOUNT_SERVER);
-   if(login <= 0 || srv == "")
+   bool tester = (MQLInfoInteger(MQL_TESTER) != 0);
+   if(tester)
+   {
+      // Nel tester login e server possono mancare: lo stato resta in memoria.
+      if(login < 0)
+         login = 0;
+      if(srv == "")
+         srv = "tester";
+   }
+   else if(login <= 0 || srv == "")
    {
       g_identityWhy = "conto non ancora disponibile (login/server)";
       return false;
    }
+   g_idOk       = true;
    g_login      = login;
    g_serverName = srv;
    g_srvHash    = HashStr(srv);
@@ -1743,7 +1758,7 @@ void TzCheck(bool force)
          {
             g_tzOk = false;
             g_tzWhy = StringFormat("fuso server misurato GMT%+.2f diverso dal modello GMT%+.2f: controlla InpServerTz e l'orologio del VPS",
-                                   meas / 3600.0, model / 3600.0);
+                                   (double)meas / 3600.0, (double)model / 3600.0);
          }
          else
          {
@@ -1835,7 +1850,7 @@ bool RebuildDayStartBalance(datetime dayStartSrv, double &B, string &info)
 
 void RefreshFtmoDay(bool force)
 {
-   if(g_login <= 0)
+   if(!g_idOk)
       return;
    datetime srvNow = TimeTradeServer();
    datetime utc;
@@ -1929,7 +1944,7 @@ bool DailyBlocked()
 // Controllo dell'equity dell'intero conto contro i pavimenti operativi (tick, timer, transazioni).
 void GuardCheck(string source)
 {
-   if(g_login <= 0)
+   if(!g_idOk)
       return;
    double E = AccountInfoDouble(ACCOUNT_EQUITY);
    if(E <= 0)
@@ -3112,7 +3127,7 @@ void NewsExportHistory()
       return;
    FileWriteString(f, "time_gmt,currency,importance,event\n");
    long offset = (long)(TimeTradeServer() - TimeGMT());     // il calendario applica l'offset di oggi a ogni data
-   offset = (long)MathRound(offset / 1800.0) * 1800;
+   offset = (long)MathRound((double)offset / 1800.0) * 1800;
    int rows = 0;
    for(int c = 0; c < nc; c++)
    {
@@ -3541,7 +3556,7 @@ void LoadStates()
 
 void SaveAccountState()
 {
-   if(g_login <= 0)
+   if(!g_idOk)
       return;
    string k[], v[];
    KV(k, v, "version", GSF_VERSION);
@@ -3567,7 +3582,7 @@ void SaveAccountState()
 
 void SaveInstanceState()
 {
-   if(g_login <= 0)
+   if(!g_idOk)
       return;
    string k[], v[];
    KV(k, v, "version", GSF_VERSION);
@@ -3618,8 +3633,8 @@ void UpdatePanel()
    if(NowSec() - last < 1.0)
       return;
    last = NowSec();
-   string t = "GoldScalper FTMO 2-Step v" + GSF_VERSION + " | " + _Symbol + " | fase " + PhaseText() + "\n";
-   if(g_login <= 0)
+   string t = StringFormat("GoldScalper FTMO 2-Step v%s | %s | fase %s\n", GSF_VERSION, _Symbol, PhaseText());
+   if(!g_idOk)
    {
       Comment(t + g_identityWhy);
       return;

@@ -79,6 +79,8 @@ Gli eventi FTMO stanno nel file `Common\Files\GSF_ftmo_news_XAUUSD.csv`, con ora
 
 `python3 bots/xauusd-goldscalper-ftmo/test/run.py`, dalla radice del repository, estrae dal `.mq5` la sezione `GSF_PURE` e la compila in C++ con [test/gsf_shim.hpp](test/gsf_shim.hpp). Le funzioni provate sono quindi quelle dell'EA. Esito attuale: **93 verifiche superate, 0 fallite**.
 
+`python3 bots/xauusd-goldscalper-ftmo/test/check_compile.py` compila in C++ l'intero sorgente con le dichiarazioni tipizzate dell'API MQL5 in [test/mql5_api.hpp](test/mql5_api.hpp). Controlla anche i `StringFormat`/`PrintFormat` (specificatori e argomenti) e le strutture passate per valore. Esito attuale: nessun errore né warning. È un controllo di sintassi e tipi, non sostituisce F7 in MetaEditor.
+
 | Caso | Risultato |
 |---|---|
 | B = 102000 | pavimento giornaliero ufficiale 97000 |
