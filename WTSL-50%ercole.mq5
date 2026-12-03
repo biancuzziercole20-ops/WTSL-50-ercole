@@ -14,14 +14,20 @@
 //    identificativo, Bid/Ask correnti, POSITION_PROFIT e le chiusure recenti
 //    con il motivo letto dallo storico (SL, TP, EA, manuale...).
 //
-//  - terminale del conto 50k (login = InpConto50k): ruolo RICEVITORE.
-//    Apre al massimo una copia da 0,50 lotti per ogni trade sorgente quando,
-//    nello stesso istante: il trade WT67 e' aperto, il 100k e' almeno 5,00
-//    di prezzo in perdita, POSITION_PROFIT <= -500, e con il prezzo reale
-//    del 50k OrderCalcProfit restituisce esattamente -250 allo stop e +750
-//    al target (precisione al centesimo). SL e TP sono gli stessi prezzi
-//    assoluti del 100k. Finestra 15:30 inclusa - 17:30 esclusa Europe/Rome,
-//    massimo 4 aperture per giorno italiano, una posizione alla volta.
+//  - terminale del conto ricevitore (login = InpConto50k): ruolo RICEVITORE.
+//    Volume e obiettivi derivano dal capitale nominale (InpCapitaleNominale):
+//    1 lotto ogni 100.000, rischio lordo 0,50%, target lordo 1,00%
+//    (50.000 -> 0,50 lotti, SL -250, TP +500; 100.000 -> 1,00, -500, +1.000).
+//    Apre al massimo una copia per ogni trade sorgente alla prima quotazione
+//    eseguibile in cui: il trade WT67 e' aperto, il 100k e' almeno 5,00 di
+//    prezzo in perdita (Bid per BUY, Ask per SELL) e POSITION_PROFIT <= -500.
+//    Ingresso a mercato (Ask per BUY, Bid per SELL). SL e TP sono calcolati
+//    dal prezzo della copia con OrderCalcProfit, volume e tick size del broker:
+//    SL sul tick piu' vicino entro il budget di rischio, TP sul tick piu' vicino
+//    al target. L'ordine parte gia' protetto; dopo il fill SL e TP vengono
+//    riallineati una sola volta al prezzo medio effettivo e poi restano fissi.
+//    Finestra 15:30 inclusa - 17:30 esclusa Europe/Rome, massimo 4 aperture
+//    per giorno italiano, una posizione alla volta.
 //
 // Il WT67 originale (WaveTrend LazyBear 10/21/4 su M15 chiuse, 1,00 lotto,
 // SL/TP a 10,00) continua a girare per conto suo sul terminale 100k. Questo
@@ -31,8 +37,8 @@
 // Il file e' scritto in ASCII puro: niente caratteri accentati.
 //+------------------------------------------------------------------+
 #property copyright   "ercole"
-#property version     "1.00"
-#property description "WTSL-50%ercole: copia i trade WT67 del conto 100k sul conto 50k (0,50 lotti, -250/+750 lordi)."
+#property version     "1.10"
+#property description "WTSL-50%ercole: copia i trade WT67 del conto 100k. Lotti dal capitale nominale (1 ogni 100.000), SL -0,50%, TP +1,00%."
 #property description "Caricare lo stesso EA su entrambi i terminali: il ruolo dipende dal login (InpConto100k / InpConto50k)."
 
 //--- parametri
@@ -52,6 +58,9 @@ input int    InpTimerMs              = 100;        // Ciclo del timer (ms)
 input int    InpMaxEtaDatiMs         = 2000;       // Eta' massima dei dati 100k per aprire (ms)
 input int    InpMaxEtaQuotazioneSec  = 30;         // Eta' massima dell'ultima quotazione 100k (s)
 
+input group "Dimensionamento del ricevitore"
+input double InpCapitaleNominale     = 50000.0;    // Capitale nominale del conto ricevitore (valuta del conto)
+
 input group "Esecuzione sul 50k"
 input int    InpDeviazionePunti      = 0;          // Deviazione massima (punti, solo esecuzione instant/request)
 input int    InpMaxTentativi         = 3;          // Tentativi dopo rifiuti certi del broker
@@ -66,9 +75,10 @@ input bool   InpLogDettagliato       = false;      // Registra ogni variazione d
 #define WTSL_VERSIONE_CANALE         1
 #define WTSL_SOGLIA_MOVIMENTO        5.00     // unita' di prezzo XAUUSD (3000 -> 2995)
 #define WTSL_SOGLIA_PERDITA_100K     500.00   // valuta del conto 100k (0,5% di 100.000)
-#define WTSL_LOTTI_50K               0.50
-#define WTSL_RISCHIO_50K             250.00   // -0,5% di 50.000
-#define WTSL_TARGET_50K              750.00   // +1,5% di 50.000
+#define WTSL_LOTTI_PER_100K          1.00     // 1 lotto ogni 100.000 di capitale nominale
+#define WTSL_RISCHIO_PERC            0.50     // perdita lorda massima allo stop, % del capitale nominale
+#define WTSL_TARGET_PERC             1.00     // profitto lordo al target, % del capitale nominale
+#define WTSL_MAX_TENTATIVI_LIVELLI   5        // riallineamenti rifiutati prima di tenere i livelli dell'ordine
 #define WTSL_SESSIONE_INIZIO_SEC     55800    // 15:30:00 Europe/Rome (inclusa)
 #define WTSL_SESSIONE_FINE_SEC       63000    // 17:30:00 Europe/Rome (esclusa)
 #define WTSL_MAX_APERTURE_GIORNO     4
@@ -91,6 +101,16 @@ input bool   InpLogDettagliato       = false;      // Registra ogni variazione d
 #define REG_INCERTA     3   // esito non certo (timeout, connessione): mai reinviare
 #define REG_RIFIUTATA   4   // rifiuto certo del broker: nessuna posizione aperta
 #define REG_CHIUSA      5   // copia aperta e poi chiusa
+
+//--- livelli della copia dopo il fill (campo "livelli" del registro)
+#define LIV_NESSUNO        0   // nessuna azione (voci precedenti a questa versione)
+#define LIV_DA_RIALLINEARE 1   // riallineare una volta al prezzo medio effettivo
+#define LIV_FISSI          2   // riallineamento fatto o chiuso: livelli fissi
+
+//--- esito del calcolo di SL/TP
+#define CALC_OK            0
+#define CALC_ERRORE        1
+#define CALC_FUORI_BUDGET  2
 
 //--- motivo di chiusura del trade sorgente
 #define MOT_SCONOSCIUTO 0
@@ -155,6 +175,7 @@ struct VoceRegistro
    int               tentativi;
    long              ticket50;      // POSITION_IDENTIFIER della copia sul 50k
    int               retcode;
+   int               livelli;       // LIV_*
   };
 
 struct PianoOrdine
@@ -162,6 +183,7 @@ struct PianoOrdine
    long              pos_id;
    int               tipo;
    double            prezzo;
+   double            volume;
    double            sl;
    double            tp;
    double            profitto_sl;
@@ -216,6 +238,12 @@ int              g_attesaTipo = -1;
 long             g_ultimaScansioneMs = 0;
 long             g_ultimoTentativoChiusuraMs = 0;
 long             g_copiaSenzaChiaveLog = 0;
+double           g_lotti = 0.0;      // volume delle copie, da InpCapitaleNominale
+double           g_rischio = 0.0;    // perdita lorda massima allo stop
+double           g_target = 0.0;     // profitto lordo al target
+long             g_livelliTicket = 0;
+int              g_tentativiLivelli = 0;
+long             g_prossimoLivelliMs = 0;
 
 //+------------------------------------------------------------------+
 //| Utilita' generali                                                |
@@ -449,17 +477,129 @@ bool Soglie100kRaggiunte(const int tipo, const double prezzoIngresso, const doub
    return (okMovimento && okPerdita);
   }
 
-// Importi lordi su 0,50 lotti: stop esattamente -250,00 e target esattamente +750,00.
-bool Importi50kEsatti(const double profittoSL, const double profittoTP, string &motivo)
+// 1 lotto ogni 100.000 di capitale nominale (per difetto al passo di volume), rischio 0,50%, target 1,00%.
+void CalcolaDimensioni(const double capitale, const double passoVolume, double &lotti, double &rischio, double &target)
   {
-   bool okSL = (Centesimi(profittoSL) == -Centesimi(WTSL_RISCHIO_50K));
-   bool okTP = (Centesimi(profittoTP) == Centesimi(WTSL_TARGET_50K));
-   motivo = "50k " + DoubleToString(WTSL_LOTTI_50K, 2) + " lotti: stop " + Soldi(profittoSL)
-            + " (richiesto -" + Soldi(WTSL_RISCHIO_50K) + "), target " + Soldi(profittoTP)
-            + " (richiesto +" + Soldi(WTSL_TARGET_50K) + ")";
-   if(!okSL || !okTP)
-      motivo = motivo + " -> importi diversi, attendo il prezzo utile";
-   return (okSL && okTP);
+   double passo = passoVolume;
+   if(passo <= 0.0)
+      passo = 0.01;
+   lotti = NormalizeDouble(MathFloor(capitale / 100000.0 * WTSL_LOTTI_PER_100K / passo + 1e-7) * passo, 8);
+   rischio = MathRound(capitale * WTSL_RISCHIO_PERC) / 100.0;
+   target = MathRound(capitale * WTSL_TARGET_PERC) / 100.0;
+  }
+
+bool ProfittoA(const int tipo, const double volume, const double apertura, const double chiusura, double &profitto)
+  {
+   ENUM_ORDER_TYPE tipoOrdine = ORDER_TYPE_SELL;
+   if(tipo == 0)
+      tipoOrdine = ORDER_TYPE_BUY;
+   profitto = 0.0;
+   return OrderCalcProfit(tipoOrdine, InpSimbolo50k, volume, apertura, chiusura, profitto);
+  }
+
+// SL e TP calcolati dal prezzo della copia con OrderCalcProfit, sul volume e sul tick size del broker.
+// SL: tick valido piu' vicino al livello ideale con perdita lorda entro il budget (al centesimo).
+// TP: tick con profitto lordo piu' vicino al target.
+int CalcolaLivelli(const int tipo, const double prezzo, const double volume, const double rischio, const double target,
+                   double &sl, double &tp, double &profittoSL, double &profittoTP, string &motivo)
+  {
+   sl = 0.0;
+   tp = 0.0;
+   profittoSL = 0.0;
+   profittoTP = 0.0;
+   int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
+   double passo = SymbolInfoDouble(InpSimbolo50k, SYMBOL_TRADE_TICK_SIZE);
+   if(passo <= 0.0)
+      passo = SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
+   if(passo <= 0.0 || prezzo <= 0.0 || volume <= 0.0 || rischio <= 0.0 || target <= 0.0)
+     {
+      motivo = "dati del simbolo o parametri non validi per calcolare SL/TP";
+      return CALC_ERRORE;
+     }
+   double verso = 1.0;              // lo stop di un SELL sta sopra il prezzo
+   if(tipo == 0)
+      verso = -1.0;                 // lo stop di un BUY sta sotto il prezzo
+   double prova = 0.0;
+   if(!ProfittoA(tipo, volume, prezzo, prezzo + verso * 100.0 * passo, prova) || prova >= 0.0)
+     {
+      motivo = "OrderCalcProfit non disponibile (errore " + IntegerToString(GetLastError()) + ")";
+      return CALC_ERRORE;
+     }
+   double valoreTick = -prova / 100.0;
+   long budget = Centesimi(rischio);
+   // SL: dal tick stimato si arretra finche' la perdita supera il budget...
+   long n = (long)MathRound(rischio / valoreTick);
+   double perdita = 0.0;
+   int giri = 0;
+   while(n > 0 && giri < 2000)
+     {
+      if(!ProfittoA(tipo, volume, prezzo, NormalizeDouble(prezzo + verso * (double)n * passo, dg), perdita))
+        {
+         motivo = "OrderCalcProfit non disponibile per lo stop (errore " + IntegerToString(GetLastError()) + ")";
+         return CALC_ERRORE;
+        }
+      if(-Centesimi(perdita) <= budget)
+         break;
+      n--;
+      giri++;
+     }
+   if(n <= 0)
+     {
+      motivo = "nessuno stop entro il budget di -" + Soldi(rischio) + ": un solo tick vale " + Soldi(valoreTick);
+      return CALC_FUORI_BUDGET;
+     }
+   // ...poi si avanza finche' il tick successivo resta entro il budget (il calcolo puo' non essere lineare)
+   giri = 0;
+   while(giri < 2000)
+     {
+      double successiva = 0.0;
+      if(!ProfittoA(tipo, volume, prezzo, NormalizeDouble(prezzo + verso * (double)(n + 1) * passo, dg), successiva))
+         break;
+      if(-Centesimi(successiva) > budget)
+         break;
+      n++;
+      perdita = successiva;
+      giri++;
+     }
+   sl = NormalizeDouble(prezzo + verso * (double)n * passo, dg);
+   profittoSL = perdita;
+   // TP: dal tick stimato ci si sposta di un tick alla volta finche' il profitto si avvicina al target
+   long m = (long)MathRound(target / valoreTick);
+   if(m < 1)
+      m = 1;
+   double profitto = 0.0;
+   if(!ProfittoA(tipo, volume, prezzo, NormalizeDouble(prezzo - verso * (double)m * passo, dg), profitto))
+     {
+      motivo = "OrderCalcProfit non disponibile per il target (errore " + IntegerToString(GetLastError()) + ")";
+      return CALC_ERRORE;
+     }
+   long scarto = Centesimi(profitto) - Centesimi(target);
+   if(scarto < 0)
+      scarto = -scarto;
+   long direzione = 1;
+   if(Centesimi(profitto) > Centesimi(target))
+      direzione = -1;
+   giri = 0;
+   while(giri < 2000 && m + direzione >= 1)
+     {
+      double vicino = 0.0;
+      if(!ProfittoA(tipo, volume, prezzo, NormalizeDouble(prezzo - verso * (double)(m + direzione) * passo, dg), vicino))
+         break;
+      long d = Centesimi(vicino) - Centesimi(target);
+      if(d < 0)
+         d = -d;
+      if(d >= scarto)
+         break;
+      m += direzione;
+      scarto = d;
+      profitto = vicino;
+      giri++;
+     }
+   profittoTP = profitto;
+   tp = NormalizeDouble(prezzo - verso * (double)m * passo, dg);
+   motivo = "SL " + DoubleToString(sl, dg) + " (lordo " + Soldi(profittoSL) + ", budget -" + Soldi(rischio) + "), TP "
+            + DoubleToString(tp, dg) + " (lordo +" + Soldi(profittoTP) + ", target +" + Soldi(target) + ")";
+   return CALC_OK;
   }
 
 // Trade sorgente aperto in sessione e copia nello stesso giorno italiano e nella stessa sessione.
@@ -1164,7 +1304,8 @@ bool SalvaRegistro()
       testo += IntegerToString(g_registro[i].pos_id) + ";" + IntegerToString(g_registro[i].tipo) + ";"
                + IntegerToString(g_registro[i].stato) + ";" + IntegerToString(g_registro[i].utc) + ";"
                + IntegerToString(g_registro[i].data_roma) + ";" + IntegerToString(g_registro[i].tentativi) + ";"
-               + IntegerToString(g_registro[i].ticket50) + ";" + IntegerToString(g_registro[i].retcode) + "\r\n";
+               + IntegerToString(g_registro[i].ticket50) + ";" + IntegerToString(g_registro[i].retcode) + ";"
+               + IntegerToString(g_registro[i].livelli) + "\r\n";
    testo += "fine=" + IntegerToString(g_nRegistro) + "\r\n";
    string tmp = g_fileRegistro + ".tmp";
    int h = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
@@ -1221,6 +1362,7 @@ bool CaricaRegistro()
       g_registro[k].tentativi = (int)StringToInteger(Campo(riga, 5, ";"));
       g_registro[k].ticket50 = StringToInteger(Campo(riga, 6, ";"));
       g_registro[k].retcode = (int)StringToInteger(Campo(riga, 7, ";"));
+      g_registro[k].livelli = (int)StringToInteger(Campo(riga, 8, ";"));   // assente nelle voci vecchie: 0
       if(g_registro[k].stato == REG_INVIO)
         {
          g_registro[k].stato = REG_INCERTA;   // riavvio durante un invio: mai reinviare
@@ -1277,6 +1419,7 @@ void SincronizzaRegistroDaStorico()
               {
                g_registro[k].stato = REG_CHIUSA;
                g_registro[k].ticket50 = pos50;
+               g_registro[k].livelli = LIV_DA_RIALLINEARE;   // eseguito dopo un esito incerto: riallineare se ancora aperta
                cambiato = true;
               }
         }
@@ -1459,8 +1602,26 @@ bool VolumeValido(const string simbolo, const double volume, string &motivo)
    return true;
   }
 
-// Prepara la richiesta sul 50k con il prezzo realmente disponibile (Ask per BUY, Bid per SELL).
-bool Prepara50k(const int tipo, const double sl100, const double tp100, PianoOrdine &p, string &codice, string &motivo)
+// SL e TP accettabili dal broker rispetto ai prezzi correnti (livello minimo di stop incluso).
+bool StopValido(const int tipo, const double sl, const MqlTick &tick)
+  {
+   double livello = (double)SymbolInfoInteger(InpSimbolo50k, SYMBOL_TRADE_STOPS_LEVEL) * SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
+   if(tipo == 0)
+      return (sl < tick.bid && sl <= tick.bid - livello);
+   return (sl > tick.ask && sl >= tick.ask + livello);
+  }
+
+bool TargetValido(const int tipo, const double tp, const MqlTick &tick)
+  {
+   double livello = (double)SymbolInfoInteger(InpSimbolo50k, SYMBOL_TRADE_STOPS_LEVEL) * SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
+   if(tipo == 0)
+      return (tp > tick.bid && tp >= tick.bid + livello);
+   return (tp < tick.ask && tp <= tick.ask - livello);
+  }
+
+// Prepara la copia con il prezzo realmente disponibile (Ask per BUY, Bid per SELL):
+// SL e TP sono calcolati da quel prezzo, non copiati dal 100k.
+bool Prepara50k(const int tipo, PianoOrdine &p, string &codice, string &motivo)
   {
    MqlTick tick;
    if(!SymbolInfoTick(InpSimbolo50k, tick) || tick.bid <= 0.0 || tick.ask <= 0.0)
@@ -1470,65 +1631,56 @@ bool Prepara50k(const int tipo, const double sl100, const double tp100, PianoOrd
       return false;
      }
    int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
-   double pt = SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
-   double sl = NormalizeDouble(sl100, dg);
-   double tp = NormalizeDouble(tp100, dg);
-   if(MathAbs(sl - sl100) > pt * 0.01 || MathAbs(tp - tp100) > pt * 0.01)
-     {
-      codice = "LIVELLI_NON_COPIABILI";
-      motivo = "SL/TP del 100k non rappresentabili con " + IntegerToString(dg) + " decimali sul 50k";
-      return false;
-     }
    double prezzo = tick.bid;
-   ENUM_ORDER_TYPE tipoOrdine = ORDER_TYPE_SELL;
    if(tipo == 0)
-     {
       prezzo = tick.ask;
-      tipoOrdine = ORDER_TYPE_BUY;
-     }
-   double livelloStop = (double)SymbolInfoInteger(InpSimbolo50k, SYMBOL_TRADE_STOPS_LEVEL) * pt;
-   bool latiOk = true;
-   if(tipo == 0)
-      latiOk = (sl < tick.bid && sl <= tick.bid - livelloStop && tp > tick.bid && tp >= tick.bid + livelloStop);
-   else
-      latiOk = (sl > tick.ask && sl >= tick.ask + livelloStop && tp < tick.ask && tp <= tick.ask - livelloStop);
-   if(!latiOk)
-     {
-      codice = "ATTESA_LIVELLI_50K";
-      motivo = "SL " + DoubleToString(sl, dg) + " / TP " + DoubleToString(tp, dg) + " non validi rispetto a Bid "
-               + DoubleToString(tick.bid, dg) + " / Ask " + DoubleToString(tick.ask, dg) + " del 50k";
-      return false;
-     }
    string m = "";
-   if(!VolumeValido(InpSimbolo50k, WTSL_LOTTI_50K, m))
+   if(!VolumeValido(InpSimbolo50k, g_lotti, m))
      {
       codice = "VOLUME_NON_AMMESSO";
       motivo = m;
       return false;
      }
+   double sl = 0.0;
+   double tp = 0.0;
    double profSL = 0.0;
    double profTP = 0.0;
-   if(!OrderCalcProfit(tipoOrdine, InpSimbolo50k, WTSL_LOTTI_50K, prezzo, sl, profSL)
-      || !OrderCalcProfit(tipoOrdine, InpSimbolo50k, WTSL_LOTTI_50K, prezzo, tp, profTP))
+   int calcolo = CalcolaLivelli(tipo, prezzo, g_lotti, g_rischio, g_target, sl, tp, profSL, profTP, m);
+   if(calcolo != CALC_OK)
      {
       codice = "ATTESA_CALCOLO_50K";
-      motivo = "OrderCalcProfit non disponibile (errore " + IntegerToString(GetLastError()) + ")";
+      if(calcolo == CALC_FUORI_BUDGET)
+         codice = "STOP_FUORI_BUDGET";
+      motivo = TipoTesto(tipo) + " a " + DoubleToString(prezzo, dg) + ": " + m + ": ingresso saltato";
       return false;
      }
-   if(!Importi50kEsatti(profSL, profTP, m))
+   if(!StopValido(tipo, sl, tick))
      {
-      codice = "ATTESA_PREZZO_50K";
-      motivo = TipoTesto(tipo) + " a " + DoubleToString(prezzo, dg) + ": " + m;
+      double livello = (double)SymbolInfoInteger(InpSimbolo50k, SYMBOL_TRADE_STOPS_LEVEL) * SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
+      string riferimento = "Ask " + DoubleToString(tick.ask, dg);
+      if(tipo == 0)
+         riferimento = "Bid " + DoubleToString(tick.bid, dg);
+      codice = "STOP_FUORI_BUDGET";
+      motivo = "nessuno stop consentito rispetta il budget: " + TipoTesto(tipo) + " a " + DoubleToString(prezzo, dg)
+               + ", lo stop entro -" + Soldi(g_rischio) + " sarebbe a " + DoubleToString(sl, dg) + " ma il broker chiede almeno "
+               + DoubleToString(livello, dg) + " da " + riferimento + ": ingresso saltato";
+      return false;
+     }
+   if(!TargetValido(tipo, tp, tick))
+     {
+      codice = "TARGET_NON_AMMESSO";
+      motivo = "TP " + DoubleToString(tp, dg) + " non ammesso dal broker con Bid " + DoubleToString(tick.bid, dg) + " / Ask "
+               + DoubleToString(tick.ask, dg) + ": ingresso saltato";
       return false;
      }
    p.tipo = tipo;
    p.prezzo = prezzo;
+   p.volume = g_lotti;
    p.sl = sl;
    p.tp = tp;
    p.profitto_sl = profSL;
    p.profitto_tp = profTP;
-   motivo = TipoTesto(tipo) + " " + DoubleToString(WTSL_LOTTI_50K, 2) + " a " + DoubleToString(prezzo, dg) + " SL " + DoubleToString(sl, dg)
-            + " TP " + DoubleToString(tp, dg) + ": " + m;
+   motivo = TipoTesto(tipo) + " " + DoubleToString(g_lotti, 2) + " a " + DoubleToString(prezzo, dg) + ": " + m;
    return true;
   }
 
@@ -1561,12 +1713,6 @@ bool CondizioniIngresso(const SnapshotSorgente &s, const datetime oraUtc, const 
      }
    if(GiaCopiato(s.pos_id, s.pos_tipo, codice, motivo))
       return false;
-   if(s.pos_sl <= 0.0 || s.pos_tp <= 0.0)
-     {
-      codice = "SORGENTE_SENZA_LIVELLI";
-      motivo = "il trade 100k #" + IntegerToString(s.pos_id) + " non ha SL e TP entrambi impostati";
-      return false;
-     }
    if(!StessaSessione((datetime)s.pos_apertura_utc, oraUtc, motivo))
      {
       codice = "FUORI_SESSIONE";
@@ -1597,7 +1743,7 @@ bool CondizioniIngresso(const SnapshotSorgente &s, const datetime oraUtc, const 
       return false;
      }
    string m100 = motivo;
-   if(!Prepara50k(s.pos_tipo, s.pos_sl, s.pos_tp, p, codice, motivo))
+   if(!Prepara50k(s.pos_tipo, p, codice, motivo))
      {
       motivo = motivo + " | " + m100;
       return false;
@@ -1613,7 +1759,7 @@ void CompilaRichiesta(const PianoOrdine &p, MqlTradeRequest &req)
    ZeroMemory(req);
    req.action = TRADE_ACTION_DEAL;
    req.symbol = InpSimbolo50k;
-   req.volume = WTSL_LOTTI_50K;
+   req.volume = p.volume;
    req.type = ORDER_TYPE_SELL;
    if(p.tipo == 0)
       req.type = ORDER_TYPE_BUY;
@@ -1627,59 +1773,157 @@ void CompilaRichiesta(const PianoOrdine &p, MqlTradeRequest &req)
    req.comment = CommentoCopia(p.pos_id, p.tipo);
   }
 
-void VerificaCopiaAperta(const PianoOrdine &p, const MqlTradeResult &res)
+// Posizione aperta della copia registrata alla voce k (la lascia selezionata). 0 se non e' visibile.
+ulong TrovaCopiaPerVoce(const int k)
   {
-   int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0)
+      ulong t = PositionGetTicket(i);
+      if(t == 0)
          continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagicRicevitore)
          continue;
+      if(g_registro[k].ticket50 > 0 && PositionGetInteger(POSITION_IDENTIFIER) == g_registro[k].ticket50)
+         return t;
       long id = 0;
       int tipo = -1;
-      if(!ChiaveDaCommento(PositionGetString(POSITION_COMMENT), id, tipo) || id != p.pos_id || tipo != p.tipo)
-         continue;
-      double prezzo = PositionGetDouble(POSITION_PRICE_OPEN);
-      double sl = PositionGetDouble(POSITION_SL);
-      double tp = PositionGetDouble(POSITION_TP);
-      double volume = PositionGetDouble(POSITION_VOLUME);
-      ENUM_ORDER_TYPE tipoOrdine = ORDER_TYPE_SELL;
-      if(p.tipo == 0)
-         tipoOrdine = ORDER_TYPE_BUY;
-      double pSL = 0.0;
-      double pTP = 0.0;
-      string importi = " | importi lordi non calcolabili (OrderCalcProfit, errore " + IntegerToString(GetLastError()) + ")";
-      if(OrderCalcProfit(tipoOrdine, InpSimbolo50k, volume, prezzo, p.sl, pSL)
-         && OrderCalcProfit(tipoOrdine, InpSimbolo50k, volume, prezzo, p.tp, pTP))
-         importi = " | lordo allo stop " + Soldi(pSL) + ", al target " + Soldi(pTP);
-      LogEvento("Copia aperta sul 50k: " + TipoTesto(p.tipo) + " " + DoubleToString(volume, 2) + " lotti a " + DoubleToString(prezzo, dg)
-                + " SL " + DoubleToString(sl, dg) + " TP " + DoubleToString(tp, dg) + importi);
-      if(MathAbs(prezzo - p.prezzo) > SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT) * 0.5)
-         LogEvento("ATTENZIONE: eseguito a " + DoubleToString(prezzo, dg) + " invece di " + DoubleToString(p.prezzo, dg)
-                   + " (slittamento): gli importi lordi realizzabili cambiano");
-      if(MathAbs(volume - WTSL_LOTTI_50K) > 1e-8)
-         LogEvento("ATTENZIONE: volume eseguito " + DoubleToString(volume, 2) + " diverso da " + DoubleToString(WTSL_LOTTI_50K, 2));
-      if(MathAbs(sl - p.sl) > 1e-8 || MathAbs(tp - p.tp) > 1e-8)
+      if(ChiaveDaCommento(PositionGetString(POSITION_COMMENT), id, tipo) && id == g_registro[k].pos_id && tipo == g_registro[k].tipo)
+         return t;
+     }
+   return 0;
+  }
+
+void FissaLivelli(const int k, const string messaggio)
+  {
+   g_registro[k].livelli = LIV_FISSI;
+   SalvaRegistro();
+   LogEvento(messaggio);
+  }
+
+// Dopo il fill riallinea SL/TP UNA volta al prezzo medio effettivo, poi li lascia fissi.
+// Ogni richiesta porta sia SL sia TP e riguarda sempre lo stesso ticket: se il broker rifiuta,
+// la posizione resta protetta dai livelli gia' presenti e si riprova.
+void GestisciLivelli(const int k)
+  {
+   if(k < 0 || k >= g_nRegistro)
+      return;
+   if(g_registro[k].livelli != LIV_DA_RIALLINEARE)
+      return;
+   if(g_livelliTicket != g_registro[k].ticket50)
+     {
+      g_livelliTicket = g_registro[k].ticket50;
+      g_tentativiLivelli = 0;
+      g_prossimoLivelliMs = 0;
+     }
+   if(OraMs() < g_prossimoLivelliMs)
+      return;
+   ulong ticket = TrovaCopiaPerVoce(k);
+   if(ticket == 0)
+      return;                         // posizione non ancora visibile: si riprova al prossimo ciclo
+   int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
+   string simbolo = PositionGetString(POSITION_SYMBOL);
+   int tipo = (int)PositionGetInteger(POSITION_TYPE);
+   double medio = PositionGetDouble(POSITION_PRICE_OPEN);
+   double volume = PositionGetDouble(POSITION_VOLUME);
+   double slAttuale = PositionGetDouble(POSITION_SL);
+   double tpAttuale = PositionGetDouble(POSITION_TP);
+   bool protetta = (slAttuale > 0.0 && tpAttuale > 0.0);
+   string attuali = "SL " + DoubleToString(slAttuale, dg) + " / TP " + DoubleToString(tpAttuale, dg);
+   string nomeCopia = "copia #" + IntegerToString((long)ticket);
+   double sl = 0.0;
+   double tp = 0.0;
+   double pSL = 0.0;
+   double pTP = 0.0;
+   string m = "";
+   if(CalcolaLivelli(tipo, medio, volume, g_rischio, g_target, sl, tp, pSL, pTP, m) != CALC_OK)
+     {
+      if(protetta)
         {
-         LogEvento("ATTENZIONE: SL/TP non presenti sulla posizione, li imposto ora");
-         MqlTradeRequest mod;
-         MqlTradeResult esito;
-         ZeroMemory(mod);
-         ZeroMemory(esito);
-         mod.action = TRADE_ACTION_SLTP;
-         mod.symbol = InpSimbolo50k;
-         mod.position = ticket;
-         mod.sl = p.sl;
-         mod.tp = p.tp;
-         mod.magic = (ulong)InpMagicRicevitore;
-         if(!OrderSend(mod, esito) || esito.retcode != TRADE_RETCODE_DONE)
-            LogEvento("ERRORE: impostazione SL/TP rifiutata: " + DescrizioneRetcode(esito.retcode) + " " + esito.comment);
+         FissaLivelli(k, nomeCopia + ": livelli non ricalcolabili al prezzo medio (" + m + "), restano " + attuali);
+         return;
         }
+      LogEvento("ATTENZIONE: " + nomeCopia + " senza SL/TP e livelli non calcolabili (" + m + "): riprovo");
+      g_prossimoLivelliMs = OraMs() + 2000;
       return;
      }
-   LogEvento("Esito " + DescrizioneRetcode(res.retcode) + " ma la posizione non e' ancora visibile: la cerco nei cicli successivi");
+   double passo = SymbolInfoDouble(InpSimbolo50k, SYMBOL_TRADE_TICK_SIZE);
+   if(passo <= 0.0)
+      passo = SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT);
+   if(MathAbs(slAttuale - sl) < passo * 0.5 && MathAbs(tpAttuale - tp) < passo * 0.5)
+     {
+      FissaLivelli(k, nomeCopia + ": SL/TP gia' allineati al prezzo medio effettivo " + DoubleToString(medio, dg) + " | " + m
+                   + "; da ora restano fissi");
+      return;
+     }
+   MqlTick tick;
+   if(TerminalInfoInteger(TERMINAL_CONNECTED) == 0 || !SymbolInfoTick(simbolo, tick))
+     {
+      g_prossimoLivelliMs = OraMs() + 2000;
+      return;
+     }
+   if(!StopValido(tipo, sl, tick) || !TargetValido(tipo, tp, tick))
+     {
+      if(protetta)
+        {
+         FissaLivelli(k, nomeCopia + ": riallineamento al prezzo medio " + DoubleToString(medio, dg) + " (SL " + DoubleToString(sl, dg)
+                      + ", TP " + DoubleToString(tp, dg) + ") non ammesso con Bid " + DoubleToString(tick.bid, dg) + " / Ask "
+                      + DoubleToString(tick.ask, dg) + ": restano " + attuali);
+         return;
+        }
+      LogEvento("ATTENZIONE: " + nomeCopia + " senza SL/TP e livelli non ammessi ora: riprovo");
+      g_prossimoLivelliMs = OraMs() + 2000;
+      return;
+     }
+   MqlTradeRequest mod;
+   MqlTradeResult esito;
+   ZeroMemory(mod);
+   ZeroMemory(esito);
+   mod.action = TRADE_ACTION_SLTP;
+   mod.symbol = simbolo;
+   mod.position = ticket;
+   mod.sl = sl;
+   mod.tp = tp;
+   mod.magic = (ulong)InpMagicRicevitore;
+   g_tentativiLivelli++;
+   if(OrderSend(mod, esito) && esito.retcode == TRADE_RETCODE_DONE)
+     {
+      FissaLivelli(k, nomeCopia + ": SL/TP riallineati al prezzo medio effettivo " + DoubleToString(medio, dg) + " | " + m
+                   + "; da ora restano fissi");
+      return;
+     }
+   string rifiuto = nomeCopia + ": riallineamento SL/TP rifiutato (" + DescrizioneRetcode(esito.retcode) + " '" + esito.comment
+                    + "'), tentativo " + IntegerToString(g_tentativiLivelli) + "/" + IntegerToString(WTSL_MAX_TENTATIVI_LIVELLI);
+   if(protetta && g_tentativiLivelli >= WTSL_MAX_TENTATIVI_LIVELLI)
+     {
+      FissaLivelli(k, rifiuto + ": restano " + attuali + " inviati con l'ordine");
+      return;
+     }
+   if(protetta)
+      LogEvento(rifiuto + ": la posizione resta protetta da " + attuali + ", riprovo sullo stesso ticket");
+   else
+      LogEvento("ATTENZIONE: " + rifiuto + ": posizione ancora senza SL/TP, riprovo sullo stesso ticket");
+   g_prossimoLivelliMs = OraMs() + 2000;
+  }
+
+void VerificaCopiaAperta(const PianoOrdine &p, const int k)
+  {
+   int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
+   ulong ticket = TrovaCopiaPerVoce(k);
+   if(ticket == 0)
+     {
+      LogEvento("Ordine eseguito ma la posizione non e' ancora visibile: SL/TP verranno controllati nei cicli successivi");
+      return;
+     }
+   double prezzo = PositionGetDouble(POSITION_PRICE_OPEN);
+   double volume = PositionGetDouble(POSITION_VOLUME);
+   LogEvento("Copia aperta sul 50k: " + TipoTesto(p.tipo) + " " + DoubleToString(volume, 2) + " lotti a " + DoubleToString(prezzo, dg)
+             + " SL " + DoubleToString(PositionGetDouble(POSITION_SL), dg) + " TP " + DoubleToString(PositionGetDouble(POSITION_TP), dg));
+   if(MathAbs(prezzo - p.prezzo) > SymbolInfoDouble(InpSimbolo50k, SYMBOL_POINT) * 0.5)
+      LogEvento("Eseguito a " + DoubleToString(prezzo, dg) + " invece di " + DoubleToString(p.prezzo, dg)
+                + " (slittamento): SL e TP vengono riallineati al prezzo medio effettivo");
+   if(MathAbs(volume - p.volume) > 1e-8)
+      LogEvento("ATTENZIONE: volume eseguito " + DoubleToString(volume, 2) + " diverso da " + DoubleToString(p.volume, 2));
+   GestisciLivelli(k);
   }
 
 void InviaCopia(const PianoOrdine &p)
@@ -1712,10 +1956,11 @@ void InviaCopia(const PianoOrdine &p)
       return;
      }
    int dg = (int)SymbolInfoInteger(InpSimbolo50k, SYMBOL_DIGITS);
-   LogEvento("Invio " + TipoTesto(p.tipo) + " " + DoubleToString(WTSL_LOTTI_50K, 2) + " " + InpSimbolo50k + " a "
+   LogEvento("Invio " + TipoTesto(p.tipo) + " " + DoubleToString(p.volume, 2) + " " + InpSimbolo50k + " a "
              + DoubleToString(p.prezzo, dg) + " SL " + DoubleToString(p.sl, dg) + " TP " + DoubleToString(p.tp, dg)
-             + " (FOK) per il trade 100k #" + IntegerToString(p.pos_id) + ", tentativo " + IntegerToString(g_registro[k].tentativi)
-             + ", lordo previsto " + Soldi(p.profitto_sl) + " / +" + Soldi(p.profitto_tp));
+             + " (FOK, ordine gia' protetto) per il trade 100k #" + IntegerToString(p.pos_id) + ", tentativo "
+             + IntegerToString(g_registro[k].tentativi) + ", lordo previsto " + Soldi(p.profitto_sl) + " / +" + Soldi(p.profitto_tp)
+             + " (budget -" + Soldi(g_rischio) + ", target +" + Soldi(g_target) + ")");
    ResetLastError();
    bool inviato = OrderSend(req, res);
    uint rc = res.retcode;
@@ -1725,10 +1970,11 @@ void InviaCopia(const PianoOrdine &p)
      {
       g_registro[k].stato = REG_APERTA;
       g_registro[k].ticket50 = (long)res.order;
+      g_registro[k].livelli = LIV_DA_RIALLINEARE;
       SalvaRegistro();
       LogEvento("Ordine eseguito: deal " + IntegerToString((long)res.deal) + ", ordine " + IntegerToString((long)res.order)
                 + ", prezzo " + DoubleToString(res.price, dg) + ", volume " + DoubleToString(res.volume, 2));
-      VerificaCopiaAperta(p, res);
+      VerificaCopiaAperta(p, k);
       g_attesaId = 0;
       g_attesaTipo = -1;
       return;
@@ -1869,7 +2115,12 @@ void Ricevitore_Ciclo()
         {
          int k = CercaVoce(sorgenteId, sorgenteTipo);
          if(k < 0 || g_registro[k].stato != REG_APERTA)
+           {
             SincronizzaRegistroDaStorico();
+            k = CercaVoce(sorgenteId, sorgenteTipo);
+           }
+         if(k >= 0)
+            GestisciLivelli(k);
         }
       GestisciCopiaAperta(ticket, sorgenteId, sorgenteTipo);
       return;
@@ -1946,15 +2197,28 @@ void Verifica(const string nome, const bool atteso, const bool osservato, const 
    Print("AUTOTEST | ", nome, " | atteso ", (atteso ? "SI" : "NO"), " | osservato ", (osservato ? "SI" : "NO"), " | ", esito, " | ", dettaglio);
   }
 
-void VerificaImporti(const string nome, const ENUM_ORDER_TYPE tipo, const double prezzo, const double sl, const double tp, const bool atteso)
+void VerificaDimensioni(const string nome, const double capitale, const double lottiAttesi, const double rischioAtteso,
+                        const double targetAtteso)
   {
+   double lotti = 0.0;
+   double rischio = 0.0;
+   double target = 0.0;
+   CalcolaDimensioni(capitale, 0.01, lotti, rischio, target);
+   bool ok = MathAbs(lotti - lottiAttesi) < 1e-9 && Centesimi(rischio) == Centesimi(rischioAtteso) && Centesimi(target) == Centesimi(targetAtteso);
+   Verifica(nome, true, ok, DoubleToString(lotti, 2) + " lotti, SL -" + Soldi(rischio) + ", TP +" + Soldi(target));
+  }
+
+void VerificaLivelliBroker(const string nome, const int tipo, const double prezzo, const double volume, const double rischio,
+                           const double target, const double slAtteso, const double tpAtteso)
+  {
+   double sl = 0.0;
+   double tp = 0.0;
    double pSL = 0.0;
    double pTP = 0.0;
    string m = "";
-   bool calcolato = OrderCalcProfit(tipo, InpSimbolo50k, WTSL_LOTTI_50K, prezzo, sl, pSL)
-                    && OrderCalcProfit(tipo, InpSimbolo50k, WTSL_LOTTI_50K, prezzo, tp, pTP);
-   bool ok = calcolato && Importi50kEsatti(pSL, pTP, m);
-   Verifica(nome, atteso, ok, m);
+   bool ok = (CalcolaLivelli(tipo, prezzo, volume, rischio, target, sl, tp, pSL, pTP, m) == CALC_OK)
+             && MathAbs(sl - slAtteso) < 1e-6 && MathAbs(tp - tpAtteso) < 1e-6;
+   Verifica(nome, true, ok, m);
   }
 
 void EseguiAutoTest()
@@ -1964,14 +2228,16 @@ void EseguiAutoTest()
    string m = "";
    Verifica("BUY 100k: Bid 2995,00 e P/L -500", true, Soglie100kRaggiunte(0, 3000.0, 2995.00, 2995.30, -500.00, 0.01, m), m);
    Verifica("SELL 100k: Ask 3005,00 e P/L -500", true, Soglie100kRaggiunte(1, 3000.0, 3004.70, 3005.00, -500.00, 0.01, m), m);
+   Verifica("Salto della soglia: P/L -498", false, Soglie100kRaggiunte(0, 3000.0, 2995.02, 2995.32, -498.00, 0.01, m), m);
+   Verifica("Salto della soglia: P/L -507, 5,07 punti", true, Soglie100kRaggiunte(0, 3000.0, 2994.93, 2995.23, -507.00, 0.01, m), m);
    Verifica("4,99 punti (P/L -499)", false, Soglie100kRaggiunte(0, 3000.0, 2995.01, 2995.31, -499.00, 0.01, m), m);
    Verifica("4,99 punti con P/L -598,80", false, Soglie100kRaggiunte(0, 3000.0, 2995.01, 2995.31, -598.80, 0.01, m), m);
    Verifica("5,00 punti con P/L -499,00", false, Soglie100kRaggiunte(0, 3000.0, 2995.00, 2995.30, -499.00, 0.01, m), m);
    Verifica("5,00 punti con P/L -499,99", false, Soglie100kRaggiunte(0, 3000.0, 2995.00, 2995.30, -499.99, 0.01, m), m);
    Verifica("3 decimali: 4,999 punti", false, Soglie100kRaggiunte(0, 3000.0, 2995.001, 2995.3, -500.00, 0.001, m), m);
-   Verifica("Importi -250/+750", true, Importi50kEsatti(-250.0, 750.0, m), m);
-   Verifica("Importi -260/+740", false, Importi50kEsatti(-260.0, 740.0, m), m);
-   Verifica("Importi -250,01/+750", false, Importi50kEsatti(-250.01, 750.0, m), m);
+   VerificaDimensioni("Ricevitore 100k: 1,00 lotto, SL -500, TP +1000", 100000.0, 1.00, 500.0, 1000.0);
+   VerificaDimensioni("Ricevitore 50k: 0,50 lotti, SL -250, TP +500", 50000.0, 0.50, 250.0, 500.0);
+   VerificaDimensioni("Ricevitore 25k: 0,25 lotti, SL -125, TP +250", 25000.0, 0.25, 125.0, 250.0);
    Verifica("Sessione 15:30:00 (estate)", true, InSessione(Utc(2026, 7, 15, 13, 30, 0)), OraRoma(Utc(2026, 7, 15, 13, 30, 0)));
    Verifica("Sessione 15:29:59 (estate)", false, InSessione(Utc(2026, 7, 15, 13, 29, 59)), OraRoma(Utc(2026, 7, 15, 13, 29, 59)));
    Verifica("Sessione 17:29:59 (estate)", true, InSessione(Utc(2026, 7, 15, 15, 29, 59)), OraRoma(Utc(2026, 7, 15, 15, 29, 59)));
@@ -1986,11 +2252,13 @@ void EseguiAutoTest()
    int tipo = -1;
    bool chiave = ChiaveDaCommento(CommentoCopia(123456789, 1), id, tipo) && id == 123456789 && tipo == 1;
    Verifica("Commento copia reversibile", true, chiave, CommentoCopia(123456789, 1));
-   // OrderCalcProfit reale del broker (esempi validi per conto in USD e contratto da 100 once)
-   Print("AUTOTEST | valuta conto ", AccountInfoString(ACCOUNT_CURRENCY), ", contratto ", DoubleToString(SymbolInfoDouble(InpSimbolo50k, SYMBOL_TRADE_CONTRACT_SIZE), 2));
-   VerificaImporti("Broker: BUY 0,50 a 2995 SL 2990 TP 3010", ORDER_TYPE_BUY, 2995.00, 2990.00, 3010.00, true);
-   VerificaImporti("Broker: SELL 0,50 a 3005 SL 3010 TP 2990", ORDER_TYPE_SELL, 3005.00, 3010.00, 2990.00, true);
-   VerificaImporti("Broker: BUY 0,50 a 2995,20 (spread)", ORDER_TYPE_BUY, 2995.20, 2990.00, 3010.00, false);
+   // OrderCalcProfit reale del broker: esempi validi per conto in USD, contratto da 100 once e tick 0,01
+   Print("AUTOTEST | valuta conto ", AccountInfoString(ACCOUNT_CURRENCY), ", contratto ",
+         DoubleToString(SymbolInfoDouble(InpSimbolo50k, SYMBOL_TRADE_CONTRACT_SIZE), 2), ", tick ",
+         DoubleToString(SymbolInfoDouble(InpSimbolo50k, SYMBOL_TRADE_TICK_SIZE), 5));
+   VerificaLivelliBroker("Broker: BUY 0,50 eseguito a 2995,20 -> SL 2990,20 TP 3005,20", 0, 2995.20, 0.50, 250.0, 500.0, 2990.20, 3005.20);
+   VerificaLivelliBroker("Broker: SELL 0,50 eseguito a 3004,80 -> SL 3009,80 TP 2994,80", 1, 3004.80, 0.50, 250.0, 500.0, 3009.80, 2994.80);
+   VerificaLivelliBroker("Broker: BUY 1,00 (ricevitore 100k) a 2995,20 -> SL 2990,20 TP 3005,20", 0, 2995.20, 1.00, 500.0, 1000.0, 2990.20, 3005.20);
    Print("AUTOTEST | completato: ", IntegerToString(g_testOk), " OK, ", IntegerToString(g_testKo), " falliti");
    Comment("WTSL-50%ercole AUTOTEST: " + IntegerToString(g_testOk) + " OK, " + IntegerToString(g_testKo) + " falliti (vedi scheda Esperti)");
   }
@@ -2050,12 +2318,28 @@ int OnInit()
          Print("Simbolo ", InpSimbolo50k, " non disponibile sul conto 50k");
          return INIT_FAILED;
         }
+      if(InpCapitaleNominale <= 0.0)
+        {
+         Print("InpCapitaleNominale deve essere positivo");
+         return INIT_PARAMETERS_INCORRECT;
+        }
+      CalcolaDimensioni(InpCapitaleNominale, SymbolInfoDouble(InpSimbolo50k, SYMBOL_VOLUME_STEP), g_lotti, g_rischio, g_target);
+      string motivoVolume = "";
+      if(!VolumeValido(InpSimbolo50k, g_lotti, motivoVolume))
+        {
+         Print("Capitale nominale ", DoubleToString(InpCapitaleNominale, 2), ": ", motivoVolume);
+         return INIT_PARAMETERS_INCORRECT;
+        }
       long riempimento = SymbolInfoInteger(InpSimbolo50k, SYMBOL_FILLING_MODE);
       g_fokDisponibile = ((riempimento & SYMBOL_FILLING_FOK) != 0);
       g_contoHedging = (AccountInfoInteger(ACCOUNT_MARGIN_MODE) == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
       LogEvento("Avvio ruolo RICEVITORE sul conto 50k " + IntegerToString(login) + " (" + AccountInfoString(ACCOUNT_CURRENCY)
                 + "), magic " + IntegerToString(InpMagicRicevitore) + ", canale " + g_fileCanale
                 + ", FOK " + (g_fokDisponibile ? "ammesso" : "NON ammesso") + ", hedging " + (g_contoHedging ? "si" : "NO"));
+      LogEvento("Capitale nominale " + DoubleToString(InpCapitaleNominale, 2) + ": copie da " + DoubleToString(g_lotti, 2)
+                + " lotti, SL entro -" + Soldi(g_rischio) + ", TP +" + Soldi(g_target) + " lordi (valuta del conto)");
+      if(AccountInfoString(ACCOUNT_CURRENCY) != "USD")
+         LogEvento("ATTENZIONE: il conto non e' in USD: budget e target sono applicati nella valuta del conto");
       if(!CaricaRegistro())
         {
          Print("Registro copie illeggibile: per sicurezza l'EA non parte. Controllare ", g_fileRegistro);

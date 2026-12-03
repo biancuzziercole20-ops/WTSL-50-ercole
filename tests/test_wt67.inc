@@ -282,7 +282,7 @@ static void TestWT67() {
       fasi[0] = e.OpensWT() == 1 && OrdineWT(e, 0, 3000.00, 2990.00, 3010.00) && e.Opens() == 0;
       e.TickBarra(c1 + 1, 60, 2997.00, 2997.30, 2996.70, 2997.00);
       e.TickBarra(c1 + 1, 90, 2995.00, 2995.30, 2994.70, 2995.00);
-      fasi[1] = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3010.00, e.PosWT() ? e.PosWT()->identifier : 0);
+      fasi[1] = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3005.00, e.PosWT() ? e.PosWT()->identifier : 0);
       for (int j = c1 + 2; j <= c2; j++) e.TickBarra(j, 1, 2995.00, 2995.30, 2994.70, 2995.00);
       fasi[2] = e.Opens() == 1 && e.OpensWT() == 1;
       e.TickBarra(c2 + 1, 1, 2993.00, 2993.30, 2993.00, 2993.30);
@@ -292,7 +292,7 @@ static void TestWT67() {
       for (int i = 0; i < 5; i++) { e.Adv(200); e.Q100(2997.69, 2997.99); e.Q50(2998.00, 2998.30); }
       fasi[4] = e.Opens() == 1;
       e.Adv(200); e.Q100(2997.70, 2998.00); e.Q50(2998.00, 2998.30);
-      fasi[5] = e.Opens() == 2 && src && OrdineCorretto(e, 1, 2998.00, 3003.00, 2983.00, src->identifier);
+      fasi[5] = e.Opens() == 2 && src && OrdineCorretto(e, 1, 2998.00, 3003.00, 2988.00, src->identifier);
       char b[96]; snprintf(b, sizeof b, "incroci sulle barre %d e %d (%d candele); ", c1, c2, c2 - c1); dett = b;
     }
     const char* nomi[6] = {"WT67 BUY @3000", "copia BUY 0.50 @2995", "nessun duplicato", "inversione: chiuse sorgente e copia",
@@ -300,7 +300,7 @@ static void TestWT67() {
     bool ok = coppia;
     for (int i = 0; i < 6; i++) { ok = ok && fasi[i]; dett += string(nomi[i]) + (fasi[i] ? " OK" : " KO") + (i < 5 ? ", " : ""); }
     Esito("E01", "Catena completa con 3 EA: WT67 -> WTSL sorgente 100k -> WTSL ricevitore 50k",
-          "WT67 BUY @3000; copia BUY 0.50 @2995 a -5/-500; incrocio opposto: WT67 chiude e vende a 2993, copia chiusa; copia SELL @2998 solo alla nuova soglia",
+          "WT67 BUY @3000; copia BUY 0.50 @2995 (SL 2990, TP 3005) a -5/-500; incrocio opposto: WT67 chiude e vende a 2993, copia chiusa; copia SELL @2998 (SL 3003, TP 2988) solo alla nuova soglia",
           dett, ok);
   }
 }

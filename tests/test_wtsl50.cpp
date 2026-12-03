@@ -90,7 +90,8 @@ struct Env {
   int OpensWT() const { int n = 0; for (auto& r : T100.sent) if (r.action == TRADE_ACTION_DEAL && r.position == 0) n++; return n; }
   int ClosesWT() const { int n = 0; for (auto& r : T100.sent) if (r.action == TRADE_ACTION_DEAL && r.position != 0) n++; return n; }
   const MockPosition* PosWT() const { for (auto& p : T100.positions) if (p.magic == MAGIC_WT67) return &p; return nullptr; }
-  EA* Make() { EA* e = new EA(); e->InpConto100k = L100; e->InpConto50k = L50; return e; }
+  double capitale = 50000.0;   // InpCapitaleNominale del ricevitore
+  EA* Make() { EA* e = new EA(); e->InpConto100k = L100; e->InpConto50k = L50; e->InpCapitaleNominale = capitale; return e; }
   int Start100() { ea100 = Make(); g_term = &T100; return ea100->OnInit(); }
   int Start50() { ea50 = Make(); g_term = &T50; return ea50->OnInit(); }
   void Start() { Start100(); Start50(); }
@@ -120,6 +121,7 @@ struct Env {
   int Opens() const { int n = 0; for (auto& r : T50.sent) if (r.action == TRADE_ACTION_DEAL && r.position == 0) n++; return n; }
   int Closes() const { int n = 0; for (auto& r : T50.sent) if (r.action == TRADE_ACTION_DEAL && r.position != 0) n++; return n; }
   int Others() const { int n = 0; for (auto& r : T50.sent) if (r.action != TRADE_ACTION_DEAL) n++; return n; }
+  MockPosition* CopyMut() { for (auto& p : T50.positions) if (p.magic == MAGIC_50K) return &p; return nullptr; }
   int Copies() const { int n = 0; for (auto& p : T50.positions) if (p.magic == MAGIC_50K) n++; return n; }
   const MockPosition* Copy() const { for (auto& p : T50.positions) if (p.magic == MAGIC_50K) return &p; return nullptr; }
   const MqlTradeRequest* LastOpen() const { const MqlTradeRequest* r = nullptr; for (auto& x : T50.sent) if (x.action == TRADE_ACTION_DEAL && x.position == 0) r = &x; return r; }
@@ -149,10 +151,11 @@ static bool OrdineCorretto(Env& e, int tipo, double prezzo, double sl, double tp
   OrderCalcProfit(r->type, r->symbol, r->volume, r->price, r->tp, pTP);
   string comm = "WTSL50|" + std::to_string(srcId) + (tipo == 0 ? "|B" : "|S");
   const MockPosition* p = e.Copy();
-  return r->type == (tipo == 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL) && std::fabs(r->volume - 0.50) < 1e-9 && std::fabs(r->price - prezzo) < 1e-9
+  double lotti = e.capitale / 100000.0;
+  long budget = std::lround(e.capitale * 0.5);       // 0,50% in centesimi
+  return r->type == (tipo == 0 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL) && std::fabs(r->volume - lotti) < 1e-9 && std::fabs(r->price - prezzo) < 1e-9
          && std::fabs(r->sl - sl) < 1e-9 && std::fabs(r->tp - tp) < 1e-9 && r->type_filling == ORDER_FILLING_FOK && (long)r->magic == MAGIC_50K
-         && r->comment == comm && std::lround(pSL * 100) == -25000 && std::lround(pTP * 100) == 75000 && p && std::fabs(p->sl - sl) < 1e-9
-         && std::fabs(p->tp - tp) < 1e-9;
+         && r->comment == comm && std::lround(pSL * 100) >= -budget && p && std::fabs(p->sl - sl) < 1e-9 && std::fabs(p->tp - tp) < 1e-9;
 }
 
 // ------------------------------------------------------------------ WaveTrend di riferimento (implementazione indipendente)
@@ -241,13 +244,13 @@ int main(int argc, char** argv) {
     long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
     int prima = 0;
     for (double b = 2999.0; b > 2995.5; b -= 1.0) { e.Tick(b, b + 0.30, b - 0.30, b); prima += e.Opens(); }
-    e.Tick(2995.50, 2995.80, 2994.70, 2995.00);        // 50k gia' a 2995 ma 100k solo a -450
+    e.Tick(2995.50, 2995.80, 2994.70, 2995.00);        // 50k a 2995 ma 100k solo a -450
     int conMeno450 = e.Opens();
     e.Tick(2995.00, 2995.30, 2994.70, 2995.00);        // tutte le condizioni
     for (int i = 0; i < 20; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    bool ok = prima == 0 && conMeno450 == 0 && e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3010.00, src);
-    Esito("T01", "BUY: 100k compra a 3000 SL 2990 TP 3010, 50k compra a 2995",
-          "1 ordine BUY 0.50 @2995.00 SL 2990.00 TP 3010.00 FOK, lordo -250.00/+750.00; nessun ordine con 100k a -450",
+    bool ok = prima == 0 && conMeno450 == 0 && e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3005.00, src);
+    Esito("T01", "BUY: 100k compra a 3000, soglie raggiunte, 50k Ask 2995.00",
+          "1 ordine BUY 0.50 @2995.00 SL 2990.00 TP 3005.00 FOK, lordo -250.00/+500.00; nessun ordine con 100k a -450",
           std::to_string(e.Opens()) + " ordine/i: " + DescriviOrdine(e) + "; con 100k a -450: " + std::to_string(conMeno450) + " ordini", ok);
   }
   // ---------------------------------------------------------------- T02 SELL
@@ -259,29 +262,53 @@ int main(int argc, char** argv) {
     for (double a = 3001.0; a < 3004.5; a += 1.0) e.Tick(a - 0.30, a, a, a + 0.30);
     e.Tick(3004.70, 3005.00, 3005.00, 3005.30);
     for (int i = 0; i < 20; i++) e.Tick(3004.70, 3005.00, 3005.00, 3005.30);
-    bool ok = e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 1, 3005.00, 3010.00, 2990.00, src);
-    Esito("T02", "SELL: 100k vende a 3000 SL 3010 TP 2990, 50k vende a 3005",
-          "1 ordine SELL 0.50 @3005.00 SL 3010.00 TP 2990.00 FOK, lordo -250.00/+750.00",
+    bool ok = e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 1, 3005.00, 3010.00, 2995.00, src);
+    Esito("T02", "SELL: 100k vende a 3000, soglie raggiunte, 50k Bid 3005.00",
+          "1 ordine SELL 0.50 @3005.00 SL 3010.00 TP 2995.00 FOK, lordo -250.00/+500.00",
           std::to_string(e.Opens()) + " ordine/i: " + DescriviOrdine(e), ok);
   }
-  // ---------------------------------------------------------------- T03 SPREAD
+  // ---------------------------------------------------------------- T03 esempi richiesti e spread
   {
-    Env e("T03_spread");
+    Env e("T03_spread_buy_299520");
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
-    for (int i = 0; i < 30; i++) e.Tick(2995.00, 2995.30, 2994.90, 2995.20);
-    int conSpread = e.Opens();
-    bool log260 = e.J50("stop -260.00") && e.J50("target 740.00");
-    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    for (int i = 0; i < 30; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    e.Tick(2995.00, 2995.30, 2994.90, 2995.20);
-    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    bool ok = conSpread == 0 && log260 && e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3010.00, src);
-    Esito("T03", "SPREAD: 100k a -500 ma il 50k compra solo a 2995.20, poi torna a 2995.00",
-          "0 ordini a 2995.20 (registrato stop -260.00 / target 740.00); poi una sola apertura a 2995.00",
-          std::to_string(conSpread) + " ordini a 2995.20" + (log260 ? " (registrato -260.00/740.00)" : " (log importi mancante)")
-              + "; dopo il ritorno: " + std::to_string(e.Opens()) + " apertura: " + DescriviOrdine(e), ok);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.20);        // 100k a -500, 50k con spread 0.50
+    int subito = e.Opens();
+    for (int i = 0; i < 30; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.20);
+    bool ok = subito == 1 && e.Opens() == 1 && e.Copies() == 1 && OrdineCorretto(e, 0, 2995.20, 2990.20, 3005.20, src);
+    Esito("T03", "Esempio BUY con spread: 100k a -500, il 50k puo' comprare solo a 2995.20 (spread 0.50)",
+          "1 ordine subito: BUY 0.50 @2995.20 SL 2990.20 TP 3005.20, lordo -250.00/+500.00; nessun altro ordine",
+          std::to_string(subito) + " al primo tick, " + std::to_string(e.Opens()) + " totali: " + DescriviOrdine(e), ok);
+  }
+  {
+    Env e("T03b_sell_300480");
+    e.Start();
+    e.Tick(3000.00, 3000.30, 3000.00, 3000.30);
+    long src = (long)e.WT67(1, 3000.00, 3010.00, 2990.00);
+    e.Tick(3004.70, 3005.00, 3004.80, 3005.30);
+    for (int i = 0; i < 10; i++) e.Tick(3004.70, 3005.00, 3004.80, 3005.30);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 1, 3004.80, 3009.80, 2994.80, src);
+    Esito("T03b", "Esempio SELL: 100k a -500, il 50k vende a 3004.80",
+          "SELL 0.50 @3004.80 SL 3009.80 TP 2994.80, lordo -250.00/+500.00", std::to_string(e.Opens()) + " ordine: " + DescriviOrdine(e), ok);
+  }
+  {
+    Env e("T03c_salto_soglia");
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.T100.positions[0].has_profit_override = true;
+    e.T100.positions[0].profit_override = -498.00;
+    for (int i = 0; i < 10; i++) e.Tick(2994.90, 2995.20, 2995.00, 2995.30);   // prezzo gia' a 5.10, P/L -498
+    int a498 = e.Opens();
+    e.T100.positions[0].profit_override = -507.00;                             // il P/L salta a -507
+    e.Tick(2994.90, 2995.20, 2995.00, 2995.30);
+    int primaQuotazione = e.Opens();
+    for (int i = 0; i < 10; i++) e.Tick(2994.90, 2995.20, 2995.00, 2995.30);
+    bool ok = a498 == 0 && primaQuotazione == 1 && e.Opens() == 1 && OrdineCorretto(e, 0, 2995.30, 2990.30, 3005.30, src);
+    Esito("T03c", "Salto della soglia: P/L del 100k da -498 a -507 con il prezzo gia' oltre 5.00",
+          "0 ordini a -498; ordine alla prima quotazione dopo il salto: BUY 0.50 @2995.30 SL 2990.30 TP 3005.30",
+          std::to_string(a498) + " a -498, " + std::to_string(primaQuotazione) + " alla prima quotazione a -507: " + DescriviOrdine(e), ok);
   }
   // ---------------------------------------------------------------- T04 movimento 4.99
   {
@@ -333,11 +360,11 @@ int main(int argc, char** argv) {
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     ulong t = e.WT67(0, 3000.00, 2990.00, 3010.00);
-    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.90, 2995.20);   // soglie 100k ok, 50k non ancora
-    BrokerClose(e.T100, t, DEAL_REASON_EXPERT, 2995.00);
-    for (int i = 0; i < 20; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    for (int i = 0; i < 10; i++) e.Tick(2995.50, 2995.80, 2995.20, 2995.50);   // 100k solo a -450: in attesa
+    BrokerClose(e.T100, t, DEAL_REASON_EXPERT, 2995.50);
+    for (int i = 0; i < 20; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);   // prezzi che altrimenti farebbero entrare
     bool ok = e.Opens() == 0 && e.J50("Attesa annullata");
-    Esito("T06", "Trade sorgente chiuso prima che il 50k arrivi a 2995.00", "0 ordini, attesa annullata",
+    Esito("T06", "Trade sorgente chiuso prima di raggiungere la soglia, poi prezzi da ingresso", "0 ordini, attesa annullata",
           std::to_string(e.Opens()) + " ordini" + (e.J50("Attesa annullata") ? ", 'Attesa annullata' registrato" : ""), ok);
   }
   // ---------------------------------------------------------------- T07 17:30 esatte e controlli di orario
@@ -347,13 +374,13 @@ int main(int argc, char** argv) {
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     e.WT67(0, 3000.00, 2990.00, 3010.00);
     e.SetRome(17, 29, 58);
-    e.Tick(2995.00, 2995.30, 2994.90, 2995.20, 0);
+    e.Tick(2995.50, 2995.80, 2995.20, 2995.50, 0);   // ancora a -450
     e.SetRome(17, 30, 0);
     e.Q100(2995.00, 2995.30);
     e.Q50(2994.70, 2995.00);                   // soglia raggiunta alle 17:30:00 esatte
     for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
     bool ok = e.Opens() == 0 && e.J50("fuori finestra");
-    Esito("T07", "Soglie e prezzo 50k raggiunti alle 17:30:00 esatte (Europe/Rome, ora legale)", "0 ordini",
+    Esito("T07", "Soglia del 100k raggiunta alle 17:30:00 esatte (Europe/Rome, ora legale)", "0 ordini",
           std::to_string(e.Opens()) + " ordini" + (e.J50("fuori finestra") ? ", motivo: fuori finestra" : ""), ok);
   }
   {
@@ -517,9 +544,9 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 10; i++) e.Tick(2997.69, 2997.99, 2998.00, 2998.30);   // 100k solo 4.99 sopra
     int a499 = e.Opens();
     e.Tick(2997.70, 2998.00, 2998.00, 2998.30);
-    bool ok = chiusure == 1 && apertureDopoInversione == 1 && a499 == 1 && e.Opens() == 2 && OrdineCorretto(e, 1, 2998.00, 3003.00, 2983.00, nuovo);
+    bool ok = chiusure == 1 && apertureDopoInversione == 1 && a499 == 1 && e.Opens() == 2 && OrdineCorretto(e, 1, 2998.00, 3003.00, 2988.00, nuovo);
     Esito("T09b", "Incrocio opposto alle 16:30: chiusura copia, il nuovo SELL deve raggiungere la sua soglia",
-          "copia BUY chiusa; nessuna apertura finche' il SELL non e' a -5.00/-500; poi SELL 0.50 @2998.00 SL 3003.00 TP 2983.00",
+          "copia BUY chiusa; nessuna apertura finche' il SELL non e' a -5.00/-500; poi SELL 0.50 @2998.00 SL 3003.00 TP 2988.00",
           std::to_string(chiusure) + " chiusura; aperture: " + std::to_string(apertureDopoInversione) + " subito, " + std::to_string(a499)
               + " a 4.99, " + std::to_string(e.Opens()) + " in soglia: " + DescriviOrdine(e), ok);
   }
@@ -637,8 +664,10 @@ int main(int argc, char** argv) {
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     e.WT67(0, 3000.00, 2990.00, 3010.00);
-    e.Tick(2995.00, 2995.30, 2994.90, 2995.20);   // 100k in soglia, 50k non ancora
-    e.Adv(3000);                                  // il terminale 100k smette di aggiornare
+    e.Tick(2995.50, 2995.80, 2995.20, 2995.50);
+    e.Adv(200);
+    e.Q100(2995.00, 2995.30);                     // il 100k pubblica la soglia raggiunta...
+    e.Adv(3000);                                  // ...e poi smette di aggiornare
     e.Q50(2994.70, 2995.00);
     int fermo = e.Opens();
     e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
@@ -701,11 +730,17 @@ int main(int argc, char** argv) {
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     e.WT67(0, 3000.00, 2990.00, 3010.00);
-    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    for (int i = 0; i < 20; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    const MqlTradeRequest* r = e.LastOpen();
     const MockPosition* p = e.Copy();
-    bool ok = e.Opens() == 1 && p && std::fabs(p->price_open - 2995.10) < 1e-9 && e.J50("slittamento") && e.J50("lordo allo stop -255.00");
-    Esito("T13d", "Esecuzione con slittamento di +0.10 sul 50k", "1 copia, avviso registrato con i nuovi importi lordi (-255.00/+745.00)",
-          std::to_string(e.Opens()) + " copia a " + (p ? F2(p->price_open) : "-") + (e.J50("slittamento") ? ", avviso registrato" : ""), ok);
+    bool richiestaProtetta = r && r->sl == 2990.00 && r->tp == 3005.00;
+    bool ok = e.Opens() == 1 && richiestaProtetta && p && std::fabs(p->price_open - 2995.10) < 1e-9 && std::fabs(p->sl - 2990.10) < 1e-9
+              && std::fabs(p->tp - 3005.10) < 1e-9 && e.Others() == 1 && e.J50("riallineati al prezzo medio effettivo 2995.10");
+    Esito("T13d", "Richiesta a 2995.00 con SL 2990.00 / TP 3005.00, eseguita a 2995.10",
+          "ordine gia' protetto; dopo il fill un solo riallineamento a SL 2990.10 / TP 3005.10, poi livelli fissi",
+          string(richiestaProtetta ? "richiesta con SL 2990.00 / TP 3005.00; " : "richiesta senza livelli attesi; ")
+              + (p ? ("ingresso " + F2(p->price_open) + ", SL " + F2(p->sl) + ", TP " + F2(p->tp)) : "nessuna copia") + ", modifiche SL/TP "
+              + std::to_string(e.Others()), ok);
   }
   // ---------------------------------------------------------------- T14 casi di sicurezza
   {
@@ -723,9 +758,11 @@ int main(int argc, char** argv) {
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     e.WT67(0, 3000.00, 0.0, 3010.00);
+    long src = e.T100.positions[0].identifier;
     for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    bool ok = e.Opens() == 0 && e.J50("[SORGENTE_SENZA_LIVELLI]");
-    Esito("T14b", "Trade 100k senza SL", "0 ordini", std::to_string(e.Opens()) + " ordini", ok);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.00, 2990.00, 3005.00, src);
+    Esito("T14b", "Trade 100k senza SL: i livelli della copia non dipendono piu' dal master", "1 ordine con SL/TP propri: BUY @2995.00 SL 2990.00 TP 3005.00",
+          std::to_string(e.Opens()) + " ordine: " + DescriviOrdine(e), ok);
   }
   {
     Env e("T14c_registro_non_scrivibile");
@@ -752,7 +789,7 @@ int main(int argc, char** argv) {
     g_term = &e.T50;
     a->OnInit();
     bool ok = a->g_testKo == 0 && a->g_testOk > 20;
-    Esito("T15", "Autotest interno dell'EA (InpAutoTest=true) su conto USD, contratto 100", "tutte le verifiche OK",
+    Esito("T15", "Autotest interno dell'EA (InpAutoTest=true) su conto USD, contratto 100", "tutte le 26 verifiche OK",
           std::to_string(a->g_testOk) + " OK, " + std::to_string(a->g_testKo) + " falliti", ok);
     delete a;
   }
@@ -799,7 +836,7 @@ int main(int argc, char** argv) {
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
     ulong src = e.WT67(0, 3000.00, 2990.00, 3010.00);
-    e.Tick(2995.00, 2995.30, 2994.90, 2995.20);
+    e.Tick(2995.50, 2995.80, 2995.20, 2995.50);       // 100k ancora a -450
     int letture = 0;
     g_hook_lettura = [&](const string& path) {
       if (path.find("canale_") == string::npos) return;
@@ -821,20 +858,181 @@ int main(int argc, char** argv) {
     Env e("T17b_verifica_finale_50k");
     e.Start();
     e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
-    e.WT67(0, 3000.00, 2990.00, 3010.00);
-    e.Tick(2995.00, 2995.30, 2994.90, 2995.20);
+    long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.50, 2995.80, 2995.20, 2995.50);       // 100k ancora a -450
     int letture = 0;
     g_hook_lettura = [&](const string& path) {
       if (path.find("canale_") == string::npos) return;
-      if (++letture == 2) { e.T50.bid = 2994.90; e.T50.ask = 2995.20; }   // lo spread si allarga in quell'istante
+      if (++letture == 2) { e.T50.bid = 2994.90; e.T50.ask = 2995.20; }   // il prezzo cambia in quell'istante
     };
     e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
     g_hook_lettura = nullptr;
-    int allargato = e.Opens();
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.20, 2990.20, 3005.20, src);
+    Esito("T17b", "L'Ask del 50k passa da 2995.00 a 2995.20 durante la verifica finale",
+          "ordine al prezzo della verifica finale con livelli ricalcolati: BUY @2995.20 SL 2990.20 TP 3005.20",
+          std::to_string(e.Opens()) + " ordine: " + DescriviOrdine(e), ok);
+  }
+  // ---------------------------------------------------------------- T18 dimensionamento dal capitale nominale
+  {
+    Env e("T18_ricevitore_100k");
+    e.capitale = 100000.0;
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.20);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.20, 2990.20, 3005.20, src);
+    Esito("T18", "Ricevitore configurato a 100.000 (InpCapitaleNominale)", "BUY 1.00 @2995.20 SL 2990.20 TP 3005.20, lordo -500.00/+1000.00",
+          DescriviOrdine(e), ok);
+  }
+  // ---------------------------------------------------------------- T19 arrotondamento al tick
+  {
+    Env e("T19_arrotondamento_sl");
+    e.T50.contract = 110.0;   // 1 tick = 0.55 USD su 0,50 lotti
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.20);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.20, 2990.66, 3004.29, src);
+    Esito("T19", "Contratto da 110: lo stop ideale (4.545 di prezzo) non cade su un tick",
+          "SL al tick piu' vicino entro il budget: 2990.66 (-249.70, non 2990.65 = -250.25); TP 3004.29 (+499.95)",
+          DescriviOrdine(e), ok);
+  }
+  {
+    Env e("T19b_arrotondamento_tp");
+    e.T50.contract = 70.0;    // 1 tick = 0.35 USD su 0,50 lotti
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    long src = (long)e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.20);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 0, 2995.20, 2988.06, 3009.49, src);
+    Esito("T19b", "Contratto da 70: il target ideale (14.2857) sta tra due tick",
+          "TP al tick piu' vicino al target: 3009.49 (+500.15, non 3009.48 = +499.80); SL 2988.06 (-249.90)",
+          DescriviOrdine(e), ok);
+  }
+  {
+    Env e("T19c_calcolo_non_lineare");
+    e.T50.nonlin = -0.01;     // OrderCalcProfit non proporzionale alla distanza (es. conversione al prezzo di chiusura)
+    e.Start();
+    e.Tick(3000.00, 3000.30, 3000.00, 3000.30);
+    long src = (long)e.WT67(1, 3000.00, 3010.00, 2990.00);
+    e.Tick(3004.70, 3005.00, 3004.80, 3005.30);
+    bool ok = e.Opens() == 1 && OrdineCorretto(e, 1, 3004.80, 3010.07, 2995.64, src);
+    Esito("T19c", "OrderCalcProfit non lineare: la stima lineare iniziale sbaglia di 22 tick sullo SL e di 94 sul TP",
+          "stessi livelli di una ricerca esaustiva tick per tick: SL 3010.07 (ultimo tick entro -250), TP 2995.64 (piu' vicino a +500)",
+          DescriviOrdine(e), ok);
+  }
+  // ---------------------------------------------------------------- T20 nessuno stop consentito entro il budget
+  {
+    Env e("T20_stop_fuori_budget");
+    e.T50.stops_level = 600;  // il broker chiede almeno 6.00 tra prezzo e stop
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    e.WT67(0, 3000.00, 2990.00, 3010.00);
+    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    int bloccati = e.Opens();
+    bool log = e.J50("[STOP_FUORI_BUDGET]") && e.J50("ingresso saltato");
+    e.T50.stops_level = 0;
     e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
-    bool ok = allargato == 0 && e.Opens() == 1;
-    Esito("T17b", "L'Ask del 50k passa da 2995.00 a 2995.20 durante la verifica finale", "0 ordini in quell'istante; 1 al ritorno a 2995.00",
-          std::to_string(allargato) + " ordini con spread allargato, " + std::to_string(e.Opens()) + " dopo", ok);
+    bool ok = bloccati == 0 && log && e.Opens() == 1;
+    Esito("T20", "Il broker chiede almeno 6.00 di distanza: nessuno stop consentito rispetta -250",
+          "0 ordini, motivo registrato (STOP_FUORI_BUDGET); ingresso quando il vincolo sparisce",
+          std::to_string(bloccati) + " ordini" + (log ? ", motivo registrato" : ", motivo NON registrato") + "; poi " + std::to_string(e.Opens()), ok);
+  }
+  // ---------------------------------------------------------------- T21 riallineamento dopo il fill
+  {
+    Env e("T21_riallineamento_ritentativi");
+    e.T50.slippage = 0.10;
+    e.T50.forced_sltp.push_back(TRADE_RETCODE_REJECT);
+    e.T50.forced_sltp.push_back(TRADE_RETCODE_REJECT);
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    const MockPosition* p = e.Copy();
+    bool protettaDopoRifiuto = p && p->sl == 2990.00 && p->tp == 3005.00 && e.Others() == 1;
+    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2995.00, 2995.30, 1000);
+    p = e.Copy();
+    bool stessoTicket = true;
+    for (auto& r : e.T50.sent) if (r.action == TRADE_ACTION_SLTP && (r.position != (p ? p->ticket : 0) || r.sl <= 0 || r.tp <= 0)) stessoTicket = false;
+    bool riallineata = p && std::fabs(p->sl - 2990.10) < 1e-9 && std::fabs(p->tp - 3005.10) < 1e-9 && e.Others() == 3;
+    e.CopyMut()->sl = 2992.00;                      // modifica manuale successiva: l'EA non deve toccarla
+    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2995.00, 2995.30, 1000);
+    p = e.Copy();
+    bool fissi = p && p->sl == 2992.00 && e.Others() == 3;
+    bool ok = protettaDopoRifiuto && stessoTicket && riallineata && fissi && e.Opens() == 1;
+    Esito("T21", "Riallineamento dopo slittamento rifiutato 2 volte dal broker",
+          "posizione sempre protetta (2990.00/3005.00), ritentativi sullo stesso ticket, al terzo SL 2990.10 / TP 3005.10; poi livelli mai piu' toccati",
+          string(protettaDopoRifiuto ? "protetta dopo il rifiuto; " : "NON protetta dopo il rifiuto; ") + std::to_string(e.Others()) + " richieste SL/TP"
+              + (stessoTicket ? " tutte sullo stesso ticket con SL e TP; " : " su ticket diversi o senza livelli; ") + (riallineata ? "riallineata; " : "non riallineata; ")
+              + (fissi ? "modifica manuale rispettata" : "livelli ritoccati"), ok);
+  }
+  {
+    Env e("T21b_riavvio_durante_riallineamento");
+    e.T50.slippage = 0.10;
+    e.T50.forced_sltp.push_back(TRADE_RETCODE_REJECT);
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    int primaRiavvio = e.Others();
+    e.Restart50();
+    for (int i = 0; i < 5; i++) e.Tick(2995.00, 2995.30, 2995.00, 2995.30, 1000);
+    const MockPosition* p = e.Copy();
+    bool riallineata = p && std::fabs(p->sl - 2990.10) < 1e-9 && std::fabs(p->tp - 3005.10) < 1e-9;
+    int dopo = e.Others();
+    e.Restart50();
+    for (int i = 0; i < 5; i++) e.Tick(2995.00, 2995.30, 2995.00, 2995.30, 1000);
+    bool ok = primaRiavvio == 1 && riallineata && dopo == 2 && e.Others() == 2 && e.Opens() == 1 && e.Copies() == 1;
+    Esito("T21b", "Riavvio con riallineamento ancora da fare, poi secondo riavvio",
+          "dopo il riavvio riallinea lo stesso ticket una volta; dopo il secondo riavvio nessuna modifica; nessun nuovo ordine",
+          std::to_string(primaRiavvio) + " tentativo prima del riavvio, " + (riallineata ? "riallineata dopo" : "non riallineata") + ", modifiche totali "
+              + std::to_string(e.Others()) + ", ordini " + std::to_string(e.Opens()), ok);
+  }
+  {
+    Env e("T21c_riallineamento_non_ammesso");
+    e.T50.slippage = 0.10;
+    e.T50.forced_sltp.push_back(TRADE_RETCODE_REJECT);
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    for (int i = 0; i < 5; i++) e.Tick(2995.00, 2995.30, 2990.05, 2990.35, 1000);   // il nuovo SL 2990.10 sarebbe sopra il Bid
+    const MockPosition* p = e.Copy();
+    bool ok = p && p->sl == 2990.00 && p->tp == 3005.00 && e.Others() == 1 && e.J50("restano SL 2990.00 / TP 3005.00");
+    Esito("T21c", "Riallineamento rifiutato e poi non piu' ammesso (Bid 2990.05 sotto il nuovo SL 2990.10)",
+          "nessuna modifica rischiosa: restano SL 2990.00 / TP 3005.00 inviati con l'ordine, motivo registrato",
+          p ? ("SL " + F2(p->sl) + ", TP " + F2(p->tp) + ", modifiche " + std::to_string(e.Others())) : "nessuna copia", ok);
+  }
+  {
+    Env e("T21d_broker_senza_livelli");
+    e.T50.strip_stops = true;
+    e.Start();
+    e.Tick(2999.70, 3000.00, 2999.70, 3000.00);
+    e.WT67(0, 3000.00, 2990.00, 3010.00);
+    e.Tick(2995.00, 2995.30, 2994.70, 2995.00);
+    const MockPosition* p = e.Copy();
+    bool ok = p && p->sl == 2990.00 && p->tp == 3005.00 && e.Others() == 1;
+    Esito("T21d", "Il broker esegue ma non applica SL/TP all'ordine", "SL 2990.00 / TP 3005.00 impostati subito sullo stesso ticket",
+          p ? ("SL " + F2(p->sl) + ", TP " + F2(p->tp)) : "nessuna copia", ok);
+  }
+  // ---------------------------------------------------------------- T22 aggiornamento da una versione precedente
+  {
+    Env e("T22_registro_vecchio");
+    long src = 5000000;
+    ulong t = BrokerOpen(e.T100, 0, 3000.00, 2990.00, 3010.00, 1.0, MAGIC_WT67, "WT67");
+    src = (long)t;
+    BrokerOpen(e.T50, 0, 2995.00, 2990.00, 3010.00, 0.50, MAGIC_50K, "WTSL50|" + std::to_string(src) + "|B");   // copia della versione 1.00
+    long id50 = e.T50.positions[0].identifier;
+    string reg = e.dir + "/common/WTSL50ercole/registro_" + std::to_string(L50) + "_da_" + std::to_string(L100) + ".txt";
+    fs::create_directories(e.dir + "/common/WTSL50ercole");
+    { std::ofstream o(reg); o << "WTSL50REG 1\r\n" << src << ";0;2;" << (g_utc_ms / 1000) << ";20260715;1;" << id50 << ";10009\r\nfine=1\r\n"; }
+    e.Start();
+    for (int i = 0; i < 10; i++) e.Tick(2995.00, 2995.30, 2994.70, 2995.00, 1000);
+    const MockPosition* p = e.Copy();
+    bool ok = p && p->sl == 2990.00 && p->tp == 3010.00 && e.Others() == 0 && e.Opens() == 0;
+    Esito("T22", "Aggiornamento con una copia della versione precedente gia' aperta (registro senza campo livelli)",
+          "la copia esistente non viene toccata (SL 2990.00 / TP 3010.00) e non si apre un duplicato",
+          p ? ("SL " + F2(p->sl) + ", TP " + F2(p->tp) + ", modifiche " + std::to_string(e.Others()) + ", ordini " + std::to_string(e.Opens())) : "copia sparita", ok);
   }
 
   TestWT67();

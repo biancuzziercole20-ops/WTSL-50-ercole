@@ -142,7 +142,10 @@ struct MockTerminal {
   long server_offset = 3 * 3600; // ora server = UTC + offset
   std::vector<MockPosition> positions;
   std::vector<MockDeal> deals;
-  std::deque<ForcedResult> forced;
+  std::deque<ForcedResult> forced;       // esiti imposti agli ordini TRADE_ACTION_DEAL
+  std::deque<uint> forced_sltp;           // esiti imposti alle modifiche TRADE_ACTION_SLTP
+  bool strip_stops = false;               // il broker esegue ma non applica SL/TP
+  double nonlin = 0.0;                    // OrderCalcProfit non lineare: profitto * (1 + nonlin * (chiusura - apertura))
   std::vector<MqlTradeRequest> sent;   // tutte le richieste OrderSend
   int selected = -1;
   std::vector<int> hist_sel;
@@ -395,6 +398,7 @@ inline void BrokerCheckStops(MockTerminal& T) {
 inline bool OrderCalcProfit(ENUM_ORDER_TYPE type, const string& s, double vol, double open, double close, double& profit) {
   if (s != g_term->symbol) return false;
   profit = (type == ORDER_TYPE_BUY ? (close - open) : (open - close)) * g_term->contract * vol;
+  profit *= 1.0 + g_term->nonlin * (close - open);
   return true;
 }
 inline bool StopsValid(const MqlTradeRequest& r) {
@@ -416,7 +420,7 @@ inline bool OrderSend(MqlTradeRequest& r, MqlTradeResult& res) {
   g_term->sent.push_back(r);
   if (!g_term->connected) { res.retcode = TRADE_RETCODE_CONNECTION; res.comment = "No connection"; return false; }
   bool execute = true; uint forced = 0;
-  if (!g_term->forced.empty()) { ForcedResult f = g_term->forced.front(); g_term->forced.pop_front(); forced = f.retcode; execute = f.executes; }
+  if (r.action == TRADE_ACTION_DEAL && !g_term->forced.empty()) { ForcedResult f = g_term->forced.front(); g_term->forced.pop_front(); forced = f.retcode; execute = f.executes; }
   if (r.action == TRADE_ACTION_DEAL && r.position == 0) {
     if (!forced) {
       if (r.type_filling == ORDER_FILLING_FOK && !(g_term->filling & SYMBOL_FILLING_FOK)) { res.retcode = TRADE_RETCODE_INVALID_FILL; res.comment = "Unsupported filling mode"; return false; }
@@ -425,7 +429,7 @@ inline bool OrderSend(MqlTradeRequest& r, MqlTradeResult& res) {
     if (execute) {
       int type = r.type == ORDER_TYPE_BUY ? 0 : 1;
       double px = (type == 0 ? g_term->ask : g_term->bid) + g_term->slippage;
-      ulong t = BrokerOpen(*g_term, type, px, r.sl, r.tp, r.volume, (long)r.magic, r.comment);
+      ulong t = BrokerOpen(*g_term, type, px, g_term->strip_stops ? 0.0 : r.sl, g_term->strip_stops ? 0.0 : r.tp, r.volume, (long)r.magic, r.comment);
       res.order = t; res.deal = t + 1; res.price = px; res.volume = r.volume;
     }
     res.retcode = forced ? forced : TRADE_RETCODE_DONE;
@@ -439,6 +443,8 @@ inline bool OrderSend(MqlTradeRequest& r, MqlTradeResult& res) {
     res.retcode = TRADE_RETCODE_DONE; res.price = px; res.volume = r.volume; return true;
   }
   if (r.action == TRADE_ACTION_SLTP) {
+    if (!g_term->forced_sltp.empty()) { uint rc = g_term->forced_sltp.front(); g_term->forced_sltp.pop_front(); if (rc != TRADE_RETCODE_DONE) { res.retcode = rc; res.comment = "forced"; return false; } }
+    if (r.sl <= 0 || r.tp <= 0) { res.retcode = TRADE_RETCODE_INVALID_STOPS; return false; }
     for (auto& p : g_term->positions) if (p.ticket == r.position) { p.sl = r.sl; p.tp = r.tp; res.retcode = TRADE_RETCODE_DONE; return true; }
     res.retcode = TRADE_RETCODE_INVALID; return false;
   }
